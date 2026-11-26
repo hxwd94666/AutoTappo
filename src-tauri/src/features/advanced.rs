@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::features::cdp::Cdp;
 use crate::features::injector;
 use crate::logging;
-use crate::{features::chest, platform::session};
+
 
 #[derive(Clone, Serialize)]
 pub struct AdvancedSnapshot {
@@ -54,6 +54,7 @@ pub struct AdvancedController {
     chest_enabled: Arc<AtomicBool>,
     left_cooldown: Arc<AtomicU64>,
     right_cooldown: Arc<AtomicU64>,
+    advanced_handling: Arc<AtomicBool>,
 }
 
 impl AdvancedController {
@@ -61,6 +62,7 @@ impl AdvancedController {
         chest_enabled: Arc<AtomicBool>,
         left_cooldown: Arc<AtomicU64>,
         right_cooldown: Arc<AtomicU64>,
+        advanced_handling: Arc<AtomicBool>,
     ) -> Self {
         Self {
             enabled: Arc::new(AtomicBool::new(false)),
@@ -71,6 +73,7 @@ impl AdvancedController {
             chest_enabled,
             left_cooldown,
             right_cooldown,
+            advanced_handling,
         }
     }
 
@@ -84,13 +87,12 @@ impl AdvancedController {
 
     pub fn start_worker(&self) {
         let enabled = Arc::clone(&self.enabled);
-        let lock_screen = Arc::clone(&self.lock_screen);
-        let hidden = Arc::clone(&self.hidden);
         let shutdown = Arc::clone(&self.shutdown);
         let status = Arc::clone(&self.status);
         let chest_enabled = Arc::clone(&self.chest_enabled);
         let left_cooldown = Arc::clone(&self.left_cooldown);
         let right_cooldown = Arc::clone(&self.right_cooldown);
+        let advanced_handling = Arc::clone(&self.advanced_handling);
 
         thread::spawn(move || {
             let mut cdp: Option<Cdp> = None;
@@ -101,10 +103,11 @@ impl AdvancedController {
             // 每次开启只允许尝试一次注入/重启，失败后不再自动杀桌宠。
             let mut restart_attempted = false;
             let mut capture_failures = 0u32;
-            let mut last_wait_signature = String::new();
+            let mut click_low_reads = 0u32;
 
             while !shutdown.load(Ordering::Relaxed) {
                 if !enabled.load(Ordering::Relaxed) {
+                    advanced_handling.store(false, Ordering::Relaxed);
                     cdp = None;
                     left_next = 0;
                     right_next = 0;
@@ -117,6 +120,7 @@ impl AdvancedController {
 
                 // 高级开箱依赖自动开箱；未开启时连注入都不做，避免无意义重启桌宠。
                 if !chest_enabled.load(Ordering::Relaxed) {
+                    advanced_handling.store(false, Ordering::Relaxed);
                     cdp = None;
                     left_next = 0;
                     right_next = 0;
@@ -190,6 +194,7 @@ impl AdvancedController {
                         Ok(url) if url.ends_with("#/") => {}
                         Ok(url) => {
                             logging::warn("advanced", format!("CDP 目标页面不是 #/，准备重连: {url}"));
+                            advanced_handling.store(false, Ordering::Relaxed);
                             cdp = None;
                             set_status(
                                 &status,
@@ -202,6 +207,7 @@ impl AdvancedController {
                             continue;
                         }
                         Err(e) => {
+                            advanced_handling.store(false, Ordering::Relaxed);
                             cdp = None;
                             set_status(
                                 &status,
@@ -220,6 +226,7 @@ impl AdvancedController {
                 let state = match client.read_state() {
                     Ok(v) => v,
                     Err(e) => {
+                        advanced_handling.store(false, Ordering::Relaxed);
                         cdp = None;
                         logging::error("advanced", format!("read_state 失败: {e}"));
                         set_status(
@@ -244,6 +251,7 @@ impl AdvancedController {
                             "advanced",
                             format!("捕获 openChest 失败({capture_failures}/3): {e}"),
                         );
+                        advanced_handling.store(false, Ordering::Relaxed);
                         if capture_failures < 3 {
                             set_status(
                                 &status,
@@ -291,31 +299,9 @@ impl AdvancedController {
                     }
                 }
 
-                // 5. 只在用户勾选的场景下接管
-                let locked = session::desktop_locked();
-                let pet_hidden = matches!(chest::pet_input_visible(), Some(false));
-                let should_claim = (lock_screen.load(Ordering::Relaxed) && locked)
-                    || (hidden.load(Ordering::Relaxed) && pet_hidden);
-                if !should_claim {
-                    let signature = format!(
-                        "locked={} pet_hidden={} lock_enabled={} hidden_enabled={}",
-                        locked,
-                        pet_hidden,
-                        lock_screen.load(Ordering::Relaxed),
-                        hidden.load(Ordering::Relaxed)
-                    );
-                    if last_wait_signature != signature {
-                        logging::info(
-                            "advanced",
-                            format!("等待锁屏/隐藏条件 {signature}"),
-                        );
-                        last_wait_signature = signature;
-                    }
-                    set_status(&status, "waiting", "等待锁屏/隐藏条件", true, true);
-                    next_try = Instant::now() + Duration::from_secs(3);
-                    continue;
-                }
-                last_wait_signature.clear();
+                // CDP 已就绪：无论是否隐藏，都由高级开箱接管，
+                // 以 openChest 的服务端响应为准，普通 UIA/像素路径暂停。
+                advanced_handling.store(true, Ordering::Relaxed);
 
                 // 7. 判断左右宝箱
                 let now_ms = state["now"].as_u64().unwrap_or(0);
@@ -356,10 +342,27 @@ impl AdvancedController {
                 // totalClickCount 是当前可消费的剩余点击数；没有该字段时退回累计值。
                 let available = state["totalClickCount"].as_u64().unwrap_or(cumulative);
                 if available < 1000 {
-                    set_status(&status, "waiting", "剩余点击数不足以开箱", true, true);
-                    next_try = Instant::now() + Duration::from_secs(60);
+                    click_low_reads = click_low_reads.saturating_add(1);
+                    logging::warn(
+                        "advanced",
+                        format!(
+                            "点击数暂不可用 total={} cumulative={} available={} reads={}",
+                            state["totalClickCount"].as_u64().unwrap_or(0),
+                            cumulative,
+                            available,
+                            click_low_reads
+                        ),
+                    );
+                    if click_low_reads <= 3 && cumulative >= 1000 {
+                        set_status(&status, "waiting", "等待点击数同步", true, true);
+                        next_try = Instant::now() + Duration::from_secs(3);
+                    } else {
+                        set_status(&status, "waiting", "剩余点击数不足以开箱", true, true);
+                        next_try = Instant::now() + Duration::from_secs(60);
+                    }
                     continue;
                 }
+                click_low_reads = 0;
 
                 // 8. 调官方 openChest；click_num 在页面内取调用瞬间的 cumulativeClickCount。
                 logging::info(
@@ -418,6 +421,7 @@ impl AdvancedController {
                             Instant::now() + Duration::from_secs(if cooling { 300 } else { 15 });
                     }
                     Err(e) => {
+                        advanced_handling.store(false, Ordering::Relaxed);
                         cdp = None;
                         logging::error("advanced", format!("openChest 调用异常 place={place} err={e}"));
                         set_status(
@@ -432,6 +436,7 @@ impl AdvancedController {
                 }
             }
 
+            advanced_handling.store(false, Ordering::Relaxed);
             set_status(&status, "idle", "高级开箱已停止", false, false);
         });
     }

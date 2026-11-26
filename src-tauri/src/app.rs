@@ -36,6 +36,7 @@ pub fn run(autostart_launch: bool) {
                 Arc::clone(&chest.enabled),
                 left_cooldown,
                 right_cooldown,
+                chest.advanced_handling_handle(),
             ));
             advanced.start_worker();
             arrange::start_worker();

@@ -311,5 +311,4 @@ mod geometry;
 mod pixel;
 mod state;
 
-pub use geometry::pet_input_visible;
 pub use state::{ensure_dpi_aware, ChestController};

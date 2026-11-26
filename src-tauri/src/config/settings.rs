@@ -192,6 +192,7 @@ mod tests {
             Arc::clone(&chest.enabled),
             left_cooldown,
             right_cooldown,
+            chest.advanced_handling_handle(),
         );
         let s = Settings {
             mode: 0,

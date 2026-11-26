@@ -14,16 +14,6 @@ extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> i32 {
     1
 }
 
-/// 桌宠输入层窗口当前是否可见。F9 隐藏时返回 Some(false)。
-pub fn pet_input_visible() -> Option<bool> {
-    let mut ctx = EnumCtx { input: 0, visual: 0 };
-    unsafe { EnumWindows(enum_cb, &mut ctx as *mut EnumCtx as isize) };
-    if ctx.input == 0 {
-        return None;
-    }
-    Some(unsafe { IsWindowVisible(ctx.input) != 0 })
-}
-
 /// 找到桌宠的输入层（真实点击接收窗口）与视觉层窗口
 pub(super) fn find_pet() -> Option<Found> {
     let mut ctx = EnumCtx { input: 0, visual: 0 };

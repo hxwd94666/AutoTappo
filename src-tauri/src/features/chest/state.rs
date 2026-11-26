@@ -53,6 +53,8 @@ pub struct ChestController {
     /// 官方 UI 可能残留 reward-btn，普通自动开箱必须用这个门禁避免误点。
     pub left_cooldown_until_ms: Arc<AtomicU64>,
     pub right_cooldown_until_ms: Arc<AtomicU64>,
+    /// 高级开箱 CDP 就绪时由它接管开箱，普通 UIA/像素路径暂停点击。
+    pub advanced_handling: Arc<AtomicBool>,
     /// 开启自动开箱时置位，让 worker 立即重扫，而不是等当前冷却睡眠结束。
     wake: Arc<AtomicBool>,
 }
@@ -173,6 +175,7 @@ impl ChestController {
             opens_failed: Arc::new(AtomicU64::new(0)),
             left_cooldown_until_ms: Arc::new(AtomicU64::new(0)),
             right_cooldown_until_ms: Arc::new(AtomicU64::new(0)),
+            advanced_handling: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -182,6 +185,10 @@ impl ChestController {
             Arc::clone(&self.left_cooldown_until_ms),
             Arc::clone(&self.right_cooldown_until_ms),
         )
+    }
+
+    pub fn advanced_handling_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.advanced_handling)
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -199,6 +206,7 @@ impl ChestController {
         let enabled = Arc::clone(&self.enabled);
         let left_cooldown = Arc::clone(&self.left_cooldown_until_ms);
         let right_cooldown = Arc::clone(&self.right_cooldown_until_ms);
+        let advanced_handling = Arc::clone(&self.advanced_handling);
         let shutdown = Arc::clone(&self.shutdown);
         let snapshot = Arc::clone(&self.snapshot);
         let opens_ok = Arc::clone(&self.opens_ok);
@@ -249,6 +257,12 @@ impl ChestController {
                         last_detail = "已关闭".to_string();
                     }
                     thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+
+                if advanced_handling.load(Ordering::Relaxed) {
+                    publish("waiting", "高级开箱接管中", &left_state, &right_state);
+                    next_check = Instant::now() + Duration::from_secs(2);
                     continue;
                 }
 
