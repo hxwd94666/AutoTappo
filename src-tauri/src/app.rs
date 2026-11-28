@@ -11,6 +11,7 @@ use crate::features::advanced::AdvancedController;
 use crate::features::arrange;
 use crate::features::chest::ChestController;
 use crate::features::clicker::ClickerController;
+use crate::features::injector;
 use crate::features::silent::SilentController;
 use crate::platform::{autostart, tray, window};
 use crate::state::{AppState, Inner};
@@ -40,6 +41,7 @@ pub fn run(autostart_launch: bool) {
             ));
             advanced.start_worker();
             arrange::start_worker();
+            injector::start_webview_monitor(Arc::clone(&advanced.enabled));
 
             // 恢复上次配置（手动启动和开机自启都走同一套）。
             let initial_settings = settings::Settings::load();
@@ -65,6 +67,25 @@ pub fn run(autostart_launch: bool) {
                 shutting_down: AtomicBool::new(false),
             });
             app.manage(AppState(Arc::clone(&inner)));
+
+            // 二次启动时通过命名事件通知本实例，而不是直接退出。
+            let activation = app.handle().clone();
+            crate::platform::single_instance::start_activation_listener(move || {
+                let handle = activation.clone();
+                let window_app = activation.clone();
+                if let Err(e) = handle.run_on_main_thread(move || {
+                    match window::ensure(&window_app) {
+                        Ok(()) => crate::logging::info("app", "二次启动：已显示或重建主窗口"),
+                        Err(e) => crate::logging::error(
+                            "app",
+                            format!("二次启动：显示主窗口失败: {e}"),
+                        ),
+                    }
+                }) {
+                    crate::logging::error("app", format!("二次启动：切回主线程失败: {e}"));
+                }
+            });
+            crate::logging::info("app", "单实例激活监听已启动");
 
             // 配置监听：F4/托盘等直接改原子量的操作也能在 0.7 秒内落盘。
             let watch = Arc::clone(&inner);
@@ -140,6 +161,7 @@ pub fn run(autostart_launch: bool) {
             commands::chest::set_auto_chest,
             commands::chest::get_advanced_status,
             commands::chest::set_advanced_enabled,
+            commands::chest::restart_pet,
             commands::layout::get_layout_edit,
             commands::layout::get_layout_manual,
             commands::layout::set_layout_manual,

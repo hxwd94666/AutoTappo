@@ -31,6 +31,7 @@
   const addSub = $("add-sub");
   const chestSwitch = $("chest-switch");
   const advSwitch = $("adv-switch");
+  const advRestart = $("adv-restart");
   const advSub = $("adv-sub");
   const arrangeSub = $("arrange-sub");
   const layoutGroup = $("layout-group");
@@ -75,8 +76,8 @@
   let layoutWrapDir = 0;
   let layoutExpanded = false;
   let layoutEditing = false;
-  let layoutEditHotkeyVK = parseInt(localStorage.getItem("autotappo_layout_edit_hotkey_vk"), 10) || 0x75;
-  let layoutEditHotkeyName = localStorage.getItem("autotappo_layout_edit_hotkey_name") || "F6";
+  let layoutEditHotkeyVK = parseInt(localStorage.getItem("autotappo_layout_edit_hotkey_vk"), 10) || 0x73;
+  let layoutEditHotkeyName = localStorage.getItem("autotappo_layout_edit_hotkey_name") || "F4";
   let layoutRecording = null;
   let autostartEnabled = false;
   let recording = false;
@@ -89,11 +90,11 @@
     localStorage.setItem("autotappo_hotkey_vk", "116");
     localStorage.setItem("autotappo_hotkey_name", "F5");
   }
-  if (layoutEditHotkeyVK === 0x74) {
-    layoutEditHotkeyVK = 0x75;
-    layoutEditHotkeyName = "F6";
-    localStorage.setItem("autotappo_layout_edit_hotkey_vk", "117");
-    localStorage.setItem("autotappo_layout_edit_hotkey_name", "F6");
+  if (layoutEditHotkeyVK === 0x74 || layoutEditHotkeyVK === 0x75) {
+    layoutEditHotkeyVK = 0x73;
+    layoutEditHotkeyName = "F4";
+    localStorage.setItem("autotappo_layout_edit_hotkey_vk", "115");
+    localStorage.setItem("autotappo_layout_edit_hotkey_name", "F4");
   }
   hotkeyValue.textContent = currentHotkeyName;
 
@@ -201,7 +202,8 @@
       layoutEditing = false;
       layoutRecording = null;
     }
-    const overlapMode = layoutMode === 'overlap';
+    // 手动模式不使用自动方向；即使自动配置是重叠，也必须允许手动编辑。
+    const overlapMode = !layoutManual && layoutMode === 'overlap';
     if (overlapMode) layoutEditing = false;
     const autoMode = advancedEnabled && !layoutManual;
     layoutManualBtn.disabled = !advancedEnabled;
@@ -210,7 +212,7 @@
     layoutAutoBtn.classList.toggle('active', !layoutManual);
     layoutModeKindSub.textContent = !advancedEnabled
       ? '开启高级开箱后可用'
-      : (layoutManual ? '手动：按 F6 编辑，自动补位关闭' : '自动：按方向与换行排列');
+      : (layoutManual ? '手动：按 F4 编辑，自动补位关闭' : '自动：按方向与换行排列');
     layoutDirectionRow.hidden = false;
     layoutWrapRow.hidden = false;
     layoutWrapDirRow.hidden = false;
@@ -280,7 +282,7 @@
         layoutWrap = Math.max(0, Number(await invoke("get_layout_wrap")) || 0);
         layoutWrapDir = Number(await invoke("get_layout_wrap_dir")) === 1 ? 1 : 0;
         layoutEditing = !!(await invoke("get_layout_edit"));
-        layoutEditHotkeyVK = Number(await invoke("get_layout_edit_hotkey")) || 0x75;
+        layoutEditHotkeyVK = Number(await invoke("get_layout_edit_hotkey")) || 0x73;
         layoutEditHotkeyName = vkLabel(layoutEditHotkeyVK);
       } else {
         layoutEditing = false;
@@ -353,8 +355,9 @@
     if (!s) return;
     advancedEnabled = autoChest && !!s.enabled;
     renderAdvSwitch();
-    if (!autoChest || !s.enabled) return;
     const state = String(s.state || "");
+    advRestart.hidden = !(autoChest && !!s.enabled && state === "error");
+    if (!autoChest || !s.enabled) return;
     const detail = String(s.detail || "");
     let text = detail || "高级开箱运行中";
     if (state === "ready") text = "运行中 · " + (detail || "CDP 已就绪");
@@ -607,6 +610,22 @@
       } catch (e) {
         alert("切换高级开箱失败：" + e);
       }
+    }
+  });
+
+  advRestart.addEventListener("click", async () => {
+    if (!isTauri || advRestart.disabled) return;
+    advRestart.disabled = true;
+    advRestart.textContent = "重启中…";
+    setAdvSub("正在重启桌宠并重新注入…", false);
+    try {
+      await invoke("restart_pet");
+      await pollAdvanced();
+    } catch (e) {
+      setAdvSub("重启桌宠失败，请查看日志", true);
+    } finally {
+      advRestart.disabled = false;
+      advRestart.textContent = "重启桌宠";
     }
   });
 

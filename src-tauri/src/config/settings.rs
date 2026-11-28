@@ -40,7 +40,7 @@ impl Default for Settings {
             running: false,
             speed: 0,
             hotkey_vk: DEFAULT_HOTKEY_VK,
-            layout_edit_hotkey_vk: 0x75,            auto_chest: false,
+            layout_edit_hotkey_vk: 0x73,            auto_chest: false,
             advanced: false,
             layout_manual: true,
             layout_mode: "h-right".into(),
@@ -61,12 +61,13 @@ impl Settings {
             .ok()
             .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
             .unwrap_or_default();
-        // 旧默认 F4 → 新默认 F5；旧手动布局 F5 → 新 F6。
+        // 旧默认 F4 → 新默认 F5；手动布局默认改为 F4。
         if s.hotkey_vk == 0x73 {
             s.hotkey_vk = DEFAULT_HOTKEY_VK;
         }
-        if s.layout_edit_hotkey_vk == 0x74 {
-            s.layout_edit_hotkey_vk = 0x75;        }
+        if s.layout_edit_hotkey_vk == 0x74 || s.layout_edit_hotkey_vk == 0x75 {
+            s.layout_edit_hotkey_vk = 0x73;
+        }
         s
     }
 
@@ -168,7 +169,7 @@ mod tests {
             running: true,
             speed: 2,
             hotkey_vk: 0x76,
-            layout_edit_hotkey_vk: 0x75,            auto_chest: true,
+            layout_edit_hotkey_vk: 0x73,            auto_chest: true,
             advanced: true,
             layout_manual: true,
             layout_mode: "h-right".into(),
@@ -199,7 +200,7 @@ mod tests {
             running: true,
             speed: 2,
             hotkey_vk: 0x76,
-            layout_edit_hotkey_vk: 0x75,            auto_chest: true,
+            layout_edit_hotkey_vk: 0x73,            auto_chest: true,
             advanced: true,
             layout_manual: true,
             layout_mode: "h-right".into(),
@@ -222,7 +223,7 @@ mod tests {
         assert_eq!(back.hotkey_vk, 0x76);
         assert!(back.auto_chest);
         assert!(back.advanced);
-        assert_eq!(back.layout_edit_hotkey_vk, 0x75);    }
+        assert_eq!(back.layout_edit_hotkey_vk, 0x73);    }
 
     #[test]
     fn missing_fields_use_defaults() {

@@ -32,7 +32,7 @@ struct Logger {
 }
 
 static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
-const KEEP_DAYS: u64 = 14;
+const KEEP_DAYS: u64 = 7;
 const MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 fn local_now() -> SystemTimeLocal {
@@ -80,7 +80,9 @@ fn cleanup_old(dir: &PathBuf) {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with("autotappo-") || !name.ends_with(".log") {
+        if !(name.starts_with("autotappo-") || name.starts_with("hook-"))
+            || !name.ends_with(".log")
+        {
             continue;
         }
         if let Ok(meta) = entry.metadata() {

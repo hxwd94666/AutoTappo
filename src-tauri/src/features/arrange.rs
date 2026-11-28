@@ -16,7 +16,7 @@ const SCRIPT: &str = include_str!("../../../web/injected/room-layout.js");
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static EDIT: AtomicBool = AtomicBool::new(false);
-static EDIT_HOTKEY: AtomicI32 = AtomicI32::new(0x75);
+static EDIT_HOTKEY: AtomicI32 = AtomicI32::new(0x73);
 static LAYOUT_MANUAL: AtomicBool = AtomicBool::new(true);
 static LAYOUT_MODE: AtomicU8 = AtomicU8::new(0);
 static LAYOUT_WRAP: AtomicU8 = AtomicU8::new(0);
@@ -88,13 +88,13 @@ pub fn edit_hotkey() -> i32 {
 }
 
 pub fn set_edit_hotkey(vk: i32) -> i32 {
-    let vk = valid_key(vk, 0x75);
+    let vk = valid_key(vk, 0x73);
     EDIT_HOTKEY.store(vk, Ordering::SeqCst);
     vk
 }
 
 pub fn set_hotkeys(edit: i32) {
-    EDIT_HOTKEY.store(valid_key(edit, 0x75), Ordering::SeqCst);
+    EDIT_HOTKEY.store(valid_key(edit, 0x73), Ordering::SeqCst);
 }
 
 pub fn set_enabled(value: bool) {
@@ -189,7 +189,7 @@ fn hotkey_worker() {
     loop {
         let edit_pressed = unsafe { (GetAsyncKeyState(edit_hotkey()) as u16) & 0x8000 != 0 };
         if ENABLED.load(Ordering::SeqCst) && edit_pressed && !edit_down {
-            if !layout_manual() || layout_mode() == "overlap" {
+            if !layout_manual() {
                 EDIT.store(false, Ordering::SeqCst);
             } else {
                 let next = !EDIT.load(Ordering::SeqCst);
@@ -219,9 +219,9 @@ mod tests {
     fn hotkeys_reject_reserved_keys_and_keep_one_layout_key() {
         set_hotkeys(0x74);
         assert_eq!(edit_hotkey(), 0x74);
-        assert_eq!(set_edit_hotkey(0x77), 0x75);
+        assert_eq!(set_edit_hotkey(0x77), 0x73);
         assert_eq!(set_edit_hotkey(0x74), 0x74);
-        set_hotkeys(0x75);
-        assert_eq!(edit_hotkey(), 0x75);
+        set_hotkeys(0x73);
+        assert_eq!(edit_hotkey(), 0x73);
     }
 }

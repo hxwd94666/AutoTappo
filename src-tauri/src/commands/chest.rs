@@ -28,6 +28,12 @@ pub fn set_advanced_enabled(state: State<'_, AppState>, enabled: bool) {
 }
 
 #[tauri::command]
+pub fn restart_pet() -> Result<(), String> {
+    logging::info("advanced", "用户请求重启桌宠");
+    crate::features::injector::restart_pet()
+}
+
+#[tauri::command]
 pub fn set_advanced_flags(state: State<'_, AppState>, lock_screen: bool, hidden: bool) {
     logging::info("settings", format!("advanced_flags lock_screen={lock_screen} hidden={hidden}"));
     let a = &state.0.advanced;

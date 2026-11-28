@@ -6,16 +6,32 @@ use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{s, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::PROCESS_INFORMATION;
 
+#[repr(C)]
+struct LocalTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn SetEnvironmentVariableW(name: PCWSTR, value: PCWSTR) -> BOOL;
+    fn GetLocalTime(value: *mut LocalTime);
 }
+
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 type CreateProcessWFn = unsafe extern "system" fn(
     PCWSTR,
@@ -107,7 +123,31 @@ fn log_dir() -> PathBuf {
 }
 
 fn log_path() -> PathBuf {
-    log_dir().join(format!("hook-{}.log", std::process::id()))
+    LOG_PATH
+        .get_or_init(|| {
+            let mut now = LocalTime {
+                year: 0,
+                month: 0,
+                day_of_week: 0,
+                day: 0,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                milliseconds: 0,
+            };
+            unsafe { GetLocalTime(&mut now) };
+            log_dir().join(format!(
+                "hook-{:04}{:02}{:02}-{:02}{:02}{:02}-{}.log",
+                now.year,
+                now.month,
+                now.day,
+                now.hour,
+                now.minute,
+                now.second,
+                std::process::id()
+            ))
+        })
+        .clone()
 }
 
 fn hook_log(args: std::fmt::Arguments) {
@@ -148,7 +188,7 @@ unsafe fn prepare(
     let mut owned = None;
     if is_webview && !has_port && !cmd.is_null() {
         let mut v: Vec<u16> = cmd_s.encode_utf16().collect();
-        v.extend(" --remote-debugging-port=9223".encode_utf16());
+        v.extend(" --remote-debugging-port=9223 --disable-gpu".encode_utf16());
         v.push(0);
         owned = Some(v);
     }

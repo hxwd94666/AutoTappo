@@ -2,7 +2,7 @@
 // 由 AutoTappo 的 arrange worker 通过 CDP 注入；几何/存储核心由 room-layout-core.js 提供。
 (() => {
   'use strict';
-  const VERSION = '16';
+  const VERSION = '19';
   if (window.__autotappoArrange) {
     if (window.__autotappoArrange.version === VERSION) {
       try { window.__autotappoArrange.setEnabled(true); } catch (e) {}
@@ -42,6 +42,8 @@
     rebuildSlots: true,
     official: false,
     lastIds: '',
+    lastVisibleIds: '',
+    wrapper: null,
     timer: 0,
     overlapRaf: 0
   };
@@ -188,13 +190,9 @@
       if (state.orig && state.idx) { try { state.idx.render = state.orig; } catch (e) {} }
       state.idx = idx;
       state.orig = idx.render;
+      state.wrapper = null;
     }
-    if (!state.orig) return;
-    idx.render = function (...args) {
-      const vnode = state.orig.apply(this, args);
-      patchVNode(vnode);
-      return vnode;
-    };
+    installRenderWrapper(idx);
     idx.update();
   }
   function viewport() {
@@ -265,7 +263,20 @@
     }
     state.idx = null;
     state.orig = null;
+    state.wrapper = null;
     state.overrides.clear();
+  }
+
+  function installRenderWrapper(idx) {
+    if (!state.orig) return;
+    if (!state.wrapper) {
+      state.wrapper = function (...args) {
+        const vnode = state.orig.apply(this, args);
+        patchVNode(vnode);
+        return vnode;
+      };
+    }
+    if (idx.render !== state.wrapper) idx.render = state.wrapper;
   }
 
   function officialIndex() {
@@ -485,14 +496,14 @@
           lastY = own.shell.y;
         }
       }
-      state.overlapRaf = window.requestAnimationFrame(frame);
+      state.overlapRaf = window.setTimeout(frame, 100);
     };
-    state.overlapRaf = window.requestAnimationFrame(frame);
+    state.overlapRaf = window.setTimeout(frame, 100);
   }
 
   function stopOverlap() {
     if (state.overlapRaf) {
-      window.cancelAnimationFrame(state.overlapRaf);
+      window.clearTimeout(state.overlapRaf);
       state.overlapRaf = 0;
     }
     restore();
@@ -517,16 +528,16 @@
     if (!list.length) return;
     state.official = false;
     detachCss();
-    state.idx = idx;
-    state.orig = idx.render;
+    if (state.idx !== idx) {
+      if (state.orig && state.idx) { try { state.idx.render = state.orig; } catch (e) {} }
+      state.idx = idx;
+      state.orig = idx.render;
+      state.wrapper = null;
+    }
     state.overrides = overlapOverrides(own, list);
     state.lastIds = list.map((c) => c.id).join(',');
     for (const c of list) settledIds.add(c.id);
-    idx.render = function (...args) {
-      const vnode = state.orig.apply(this, args);
-      patchVNode(vnode);
-      return vnode;
-    };
+    installRenderWrapper(idx);
     idx.update();
     startOverlap();
   }
@@ -622,13 +633,9 @@
       if (state.orig && state.idx) { try { state.idx.render = state.orig; } catch (e) {} }
       state.idx = idx;
       state.orig = idx.render;
+      state.wrapper = null;
     }
-    if (!state.orig) return;
-    idx.render = function (...args) {
-      const vnode = state.orig.apply(this, args);
-      patchVNode(vnode);
-      return vnode;
-    };
+    installRenderWrapper(idx);
     idx.update();
     setTimeout(refresh, 20);
   }
@@ -640,20 +647,24 @@
     if (!idx) return;
     const id = identity();
     const k = slotKeyOf(id);
-    const ids = cats().map((c) => c.id).join(',');
+    const allCats = cats();
+    const ids = allCats.map((c) => c.id).join(',');
+    const visibleIds = allCats.filter((c) => isCatVisible(c.el)).map((c) => c.id).join(',');
+    const visibilityChanged = visibleIds !== state.lastVisibleIds;
+    if (visibilityChanged) state.lastVisibleIds = visibleIds;
     if (state.manualMode) {
-      if (k !== state.key || ids !== state.lastIds) applyManual();
+      if (k !== state.key || ids !== state.lastIds || visibilityChanged) applyManual();
       return;
     }
     if (state.layoutMode === 'overlap') {
-      if (k !== state.key || ids !== state.lastIds || !state.overlapRaf) applyOverlap();
+      if (k !== state.key || ids !== state.lastIds || visibilityChanged || !state.overlapRaf) applyOverlap();
       return;
     }
     const hasApi = !!window.__autotappoRoomApi;
     const modePending = hasApi && !state.official;
     const cssPending = !state.official && (!state.overrides.size || state.idx !== idx);
     if (!hasApi) state.official = false;
-    if (modePending || cssPending || k !== state.key || ids !== state.lastIds) {
+    if (modePending || cssPending || k !== state.key || ids !== state.lastIds || visibilityChanged) {
       state.lastIds = ids;
       apply();
     }
@@ -898,7 +909,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['style', 'class', 'data-room-cat-id']
+      attributeFilter: ['class', 'data-room-cat-id']
     });
   }
 

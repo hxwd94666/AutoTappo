@@ -6,10 +6,12 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use crate::logging;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -25,6 +27,29 @@ use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW,
 };
+
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn K32GetProcessMemoryInfo(
+        process: HANDLE,
+        counters: *mut ProcessMemoryCounters,
+        cb: u32,
+    ) -> BOOL;
+}
 
 pub const CDP_PORT: u16 = 9223;
 
@@ -184,24 +209,7 @@ fn copy_hook_log(pid: u32) {
 }
 
 fn webview_process_count() -> usize {
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut count = 0usize;
-        let mut ok = Process32FirstW(snap, &mut entry).is_ok();
-        while ok {
-            let name = String::from_utf16_lossy(&entry.szExeFile);
-            if name.trim_end_matches('\0').eq_ignore_ascii_case("msedgewebview2.exe") {
-                count += 1;
-            }
-            ok = Process32NextW(snap, &mut entry).is_ok();
-        }
-        let _ = CloseHandle(snap);
-        count
-    }
+    webview_processes().len()
 }
 
 fn terminate(pid: u32) -> Result<(), String> {
@@ -456,7 +464,7 @@ fn start_process(exe: &Path, inject: Option<&Path>) -> Result<u32, String> {
                 if !value.is_empty() && !value.ends_with(' ') {
                     value.push(' ');
                 }
-                value.push_str("--remote-debugging-port=9223");
+                value.push_str("--remote-debugging-port=9223 --disable-gpu");
             }
             std::env::set_var(env_key, &value);
             logging::info("inject", format!("设置 {env_key}={value}"));
@@ -501,6 +509,297 @@ fn start_process(exe: &Path, inject: Option<&Path>) -> Result<u32, String> {
 }
 
 /// 确保桌宠以「带 CDP 端口」的方式运行。会强杀一次旧桌宠。
+#[derive(Clone)]
+struct WebViewProc {
+    pid: u32,
+    ppid: u32,
+    working_set: u64,
+    private_bytes: u64,
+}
+
+fn process_memory(pid: u32) -> Option<(u64, u64)> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        let ok = K32GetProcessMemoryInfo(h, &mut counters, counters.cb).as_bool();
+        let _ = CloseHandle(h);
+        if ok {
+            Some((counters.working_set_size as u64, counters.pagefile_usage as u64))
+        } else {
+            None
+        }
+    }
+}
+
+fn webview_processes() -> Vec<WebViewProc> {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+        while ok {
+            let name = String::from_utf16_lossy(&entry.szExeFile);
+            if name.trim_end_matches('\0').eq_ignore_ascii_case("msedgewebview2.exe") {
+                let (working_set, private_bytes) =
+                    process_memory(entry.th32ProcessID).unwrap_or((0, 0));
+                out.push(WebViewProc {
+                    pid: entry.th32ProcessID,
+                    ppid: entry.th32ParentProcessID,
+                    working_set,
+                    private_bytes,
+                });
+            }
+            ok = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        out.sort_by_key(|p| p.pid);
+        out
+    }
+}
+
+fn crashpad_reports_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        PathBuf::from(base)
+            .join("com.kuro.wuwatappo.cn")
+            .join("EBWebView")
+            .join("Crashpad")
+            .join("reports"),
+    )
+}
+
+fn newest_crash_dump() -> Option<(PathBuf, u64)> {
+    let dir = crashpad_reports_dir()?;
+    let mut best: Option<(PathBuf, u64)> = None;
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("dmp") {
+            continue;
+        }
+        let len = entry.metadata().ok().map(|m| m.len()).unwrap_or(0);
+        let replace = match &best {
+            None => true,
+            Some((old, _)) => entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .zip(std::fs::metadata(old).and_then(|m| m.modified()).ok())
+                .map(|(a, b)| a > b)
+                .unwrap_or(false),
+        };
+        if replace {
+            best = Some((path, len));
+        }
+    }
+    best
+}
+
+fn u32_at(b: &[u8], off: usize) -> Option<u32> {
+    b.get(off..off + 4)
+        .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+}
+
+fn u64_at(b: &[u8], off: usize) -> Option<u64> {
+    b.get(off..off + 8).map(|v| {
+        u64::from_le_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]])
+    })
+}
+
+fn minidump_exception(path: &Path) -> Option<(u32, u64)> {
+    let b = std::fs::read(path).ok()?;
+    if b.get(0..4)? != b"MDMP" {
+        return None;
+    }
+    let streams = u32_at(&b, 8)? as usize;
+    let dir = u32_at(&b, 12)? as usize;
+    for i in 0..streams {
+        let off = dir.checked_add(i.checked_mul(12)?)?;
+        if u32_at(&b, off)? == 6 {
+            let rva = u32_at(&b, off + 8)? as usize;
+            let rec = rva.checked_add(8)?;
+            return Some((u32_at(&b, rec)?, u64_at(&b, rec + 24)?));
+        }
+    }
+    None
+}
+
+fn crash_kind(code: u32) -> &'static str {
+    if code == 0xE0000008 {
+        "renderer OOM / Chromium OOM"
+    } else if code == 0xC0000005 {
+        "access violation"
+    } else {
+        "unknown"
+    }
+}
+
+fn is_under_root(pid: u32, root: u32, all: &[WebViewProc]) -> bool {
+    let mut current = pid;
+    for _ in 0..32 {
+        if current == root {
+            return true;
+        }
+        let Some(parent) = all.iter().find(|p| p.pid == current) else {
+            return false;
+        };
+        if parent.ppid == 0 || parent.ppid == current {
+            return false;
+        }
+        current = parent.ppid;
+    }
+    false
+}
+
+/// 每 30 秒记录 WuwaTappo 名下的 WebView2 内存健康，以及新出现的 Crashpad dump。
+/// 只在 PID 集合、总内存变化超过 64 MB，或每 5 分钟时输出完整快照，避免刷屏。
+pub fn start_webview_monitor(advanced_enabled: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut last_pids: Vec<u32> = Vec::new();
+        let mut last_total: u64 = 0;
+        let mut last_wuwa: Option<u32> = None;
+        let mut last_dump = newest_crash_dump();
+        let mut last_auto_restart: Option<Instant> = None;
+        let mut last_full = Instant::now() - Duration::from_secs(300);
+        loop {
+            let all = webview_processes();
+            let wuwa = find_pet_pid();
+            let procs: Vec<WebViewProc> = match wuwa {
+                Some(root) => all
+                    .iter()
+                    .filter(|p| is_under_root(p.pid, root, &all))
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            let pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+            let total_private: u64 = procs.iter().map(|p| p.private_bytes).sum();
+            let changed = pids != last_pids
+                || wuwa != last_wuwa
+                || total_private.abs_diff(last_total) > 64 * 1024 * 1024
+                || last_full.elapsed() >= Duration::from_secs(300);
+            if changed {
+                logging::info(
+                    "webview",
+                    format!(
+                        "健康快照 wuwa={:?} count={} all_count={} total_private_mb={} cdp={}",
+                        wuwa,
+                        procs.len(),
+                        all.len(),
+                        total_private / 1024 / 1024,
+                        cdp_alive()
+                    ),
+                );
+                for p in &procs {
+                    logging::info(
+                        "webview",
+                        format!(
+                            "pid={} ppid={} working_mb={} private_mb={}",
+                            p.pid,
+                            p.ppid,
+                            p.working_set / 1024 / 1024,
+                            p.private_bytes / 1024 / 1024
+                        ),
+                    );
+                }
+                last_pids = pids;
+                last_total = total_private;
+                last_wuwa = wuwa;
+                last_full = Instant::now();
+            }
+
+            if let Some((path, len)) = newest_crash_dump() {
+                let changed = match &last_dump {
+                    Some((old, old_len)) => old != &path || *old_len != len,
+                    None => true,
+                };
+                if changed {
+                    let exc = minidump_exception(&path);
+                    logging::warn(
+                        "webview",
+                        match exc {
+                            Some((code, addr)) => format!(
+                                "发现崩溃 dump={} size={} exception=0x{:08X} ({}) addr=0x{:X}",
+                                path.display(),
+                                len,
+                                code,
+                                crash_kind(code),
+                                addr
+                            ),
+                            None => format!(
+                                "发现崩溃 dump={} size={}（无法解析异常码）",
+                                path.display(),
+                                len
+                            ),
+                        },
+                    );
+                    last_dump = Some((path, len));
+                    let oom = matches!(exc, Some((0xE0000008, _)));
+                    let can_recover = oom
+                        && wuwa.is_some()
+                        && advanced_enabled.load(Ordering::Relaxed)
+                        && last_auto_restart
+                            .map(|t| t.elapsed() >= Duration::from_secs(30 * 60))
+                            .unwrap_or(true);
+                    if can_recover {
+                        last_auto_restart = Some(Instant::now());
+                        logging::warn(
+                            "webview",
+                            "检测到 renderer OOM，自动重启 WuwaTappo 并重新注入",
+                        );
+                        std::thread::spawn(|| match restart_pet() {
+                            Ok(()) => logging::info("webview", "renderer OOM 自动恢复完成"),
+                            Err(e) => logging::error(
+                                "webview",
+                                format!("renderer OOM 自动恢复失败: {e}"),
+                            ),
+                        });
+                    }
+                }
+            }
+
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
+}
+
+pub fn restart_pet() -> Result<(), String> {
+    if let Some(pid) = find_pet_pid() {
+        logging::warn("inject", format!("重启桌宠 pid={pid}"));
+        terminate_tree(pid)?;
+        if !wait_gone(pid, Duration::from_secs(5)) {
+            logging::warn("inject", format!("重启桌宠：旧进程未在 5 秒内退出 pid={pid}"));
+        }
+    } else {
+        logging::info("inject", "重启桌宠：当前没有 WuwaTappo 进程");
+    }
+    // 杀掉旧进程后 WebView2 的调试端口可能还会短暂存活；
+    // 必须等端口关闭，否则 ensure_cdp_pet 会误判“CDP 已在线”而跳过启动。
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while cdp_alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if cdp_alive() {
+        logging::error("inject", "重启桌宠：旧 CDP 端口仍被占用，放弃启动");
+        return Err("旧 CDP 端口仍被占用，请稍后重试或重启 AutoTappo".into());
+    }
+    ensure_cdp_pet()
+}
+
 pub fn ensure_cdp_pet() -> Result<(), String> {
     logging::info("inject", "ensure_cdp_pet 开始");
     if cdp_alive() {

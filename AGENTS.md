@@ -119,7 +119,7 @@ app.rs 的 setup 顺序：
 ### 数据格式
 
 - settings.json 路径：%APPDATA%\AutoTappo\settings.json
-- 日志目录：%LOCALAPPDATA%\AutoTappo\logs，按天保存 14 天
+- 日志目录：%LOCALAPPDATA%\AutoTappo\logs，统一保留 7 天
 - 手动存档 key：autotappo-room-manual-v9:<account>:<room>
 - 手动存档版本：v9，仅存房间槽位，不绑定好友 ID
 - 自动配置全局：layout_manual / layout_mode / layout_wrap / layout_wrap_dir
@@ -134,8 +134,9 @@ app.rs 的 setup 顺序：
 - 静默模式不发送键盘事件；
 - 静默预算：30 分钟 2000~2150，单次 40~90；
 - 自动开箱临近就绪每 5 秒复查，最长 60 秒；
-- 高级开箱每次启用只尝试一次注入/重启；
-- 高级开箱失败显示原因并停止自动重启；
+- 高级开箱每次启用默认只尝试一次注入/重启；
+- 高级开箱失败显示原因并停止无限自动重启；
+- 检测到新的 renderer OOM dump 时允许一次自动恢复，30 分钟内不重复；
 - 本项目没有自动更新；
 - 前端没有会话清零入口。
 
@@ -187,6 +188,7 @@ advanced.rs + injector.rs + cdp.rs：
 - 每次启用只允许一次注入/重启；
 - 失败状态显示在设置行，不再自动无限重启；
 - CDP 捕获失败先重试 3 次，失败时清理断点并 resume/disable Debugger；
+- 发现新的 `0xE0000008` renderer OOM dump 且高级开箱开启时，自动重启 WuwaTappo 一次；30 分钟内不重复自动重启；
 - WuwaTappo 路径必须精确匹配 WuwaTappo.exe，防止误启动其他鸣潮工具。
 
 ### 6.4 位置排列
@@ -198,13 +200,13 @@ arrange.rs + web/injected：
 - 保存完整壳和可见矩形；
 - 自动固定 19 个好友槽；配置全局，不保存自动槽位；新好友填最低空槽，离开最小补位；
 - 手动按房间保存槽位；手动档为空不做任何操作；空槽保留，新好友填最小空槽；
-- 手动没有空槽时新好友保持官方默认；F6 保存才创建新槽；
+- 手动没有空槽时新好友保持官方默认；F4 保存才创建新槽；
 - 手动槽位按距自己的距离编号，重排只改编号不改坐标；
-- 自动 F6 禁用；手动 F6 单键编辑/保存；
+- 自动 F4 禁用；手动 F4 单键编辑/保存；
 - 位置排列默认收起；自动不追加第 20 个好友槽；
 - 重叠只属于自动模式，手动不支持；
 - 新成员/返回成员有短暂隐藏保护；
-- 观察器改动风险较高，修改后必须实测新进、离线返回、F6 手动布局、横竖/重叠切换；
+- 观察器改动风险较高，修改后必须实测新进、离线返回、F4 手动布局、横竖/重叠切换；
 - 默认单实例，避免两个 worker 互相覆盖模式。
 
 ### 6.5 Web UI
@@ -221,7 +223,9 @@ web/ui/app.js：
 logging.rs：
 
 - 日志目录 `%LOCALAPPDATA%\AutoTappo\logs`；
-- 按天写入 `autotappo-YYYY-MM-DD.log`，保留 14 天；
+- 按天写入 `autotappo-YYYY-MM-DD.log`；
+- Hook 写入 `hook-YYYYMMDD-HHMMSS-<PID>.log`；
+- `autotappo-*.log` 与 `hook-*.log` 统一保留 7 天；
 - 记录应用启动、设置、注入、CDP 目标、捕获、隐藏/锁屏和 openChest 结果；
 - 不记录账号、房间号、昵称等隐私信息；
 - 标题栏日志按钮通过 `open_log_dir` 打开目录；
@@ -247,6 +251,7 @@ logging.rs：
     get_advanced_status
     set_advanced_enabled
     set_advanced_flags
+    restart_pet
     get_layout_manual
     set_layout_manual
     get_layout_mode
@@ -331,7 +336,7 @@ Web：
 
 - 至少运行对应测试；
 - 涉及 Tauri command 时核对前端 invoke；
-- 涉及位置排列时实测 F6 手动布局、新成员、返回成员；
+- 涉及位置排列时实测 F4 手动布局、新成员、返回成员；
 - 涉及高级开箱时实测失败状态和单次重启；
 - 提交信息写清改动和原因。
 
